@@ -565,6 +565,41 @@ table.tbl .t-strong{font-weight:600}
 .receipt-paper h4{margin:0 0 2px;font-size:13px;letter-spacing:.5px}
 
 
+/* ---------- Google account / device lock ---------- */
+.account-btn{
+  height:28px;padding:0 10px 0 8px;border-radius:999px;border:1px solid var(--line);
+  background:#fff;color:var(--text-2);display:inline-flex;align-items:center;gap:6px;
+  font-size:11px;font-weight:650;white-space:nowrap;flex:none;
+  transition:background .18s ease,border-color .18s ease,color .18s ease,transform .18s ease;
+}
+.account-btn:hover{transform:translateY(-1px);background:var(--green-50);border-color:var(--green-200);color:var(--green-800)}
+.account-btn .acc-label{max-width:96px;overflow:hidden;text-overflow:ellipsis}
+.account-btn.signed-in{padding-left:3px;background:var(--green-50);border-color:var(--green-100);color:var(--green-800)}
+.account-btn img{width:22px;height:22px;border-radius:50%;object-fit:cover;flex:none}
+.account-btn .acc-initial{width:22px;height:22px;border-radius:50%;background:var(--green-700);color:#fff;display:grid;place-items:center;font-size:10px;font-weight:700;flex:none}
+.account-btn .g-glyph{flex:none}
+@media (max-width:600px){.account-btn .acc-label{display:none}.account-btn{padding:0 8px}.account-btn.signed-in{padding:0 3px}}
+#settingsPane{display:flex;flex-direction:column;gap:14px}
+.signin-hero{display:flex;align-items:center;gap:11px;min-width:0}
+.signin-orb{
+  width:42px;height:42px;border-radius:13px;flex:none;display:grid;place-items:center;
+  background:var(--green-50);color:var(--green-800);
+}
+.acc-pic{width:42px;height:42px;border-radius:50%;object-fit:cover;flex:none;border:1px solid var(--line)}
+.google-slot{display:flex;justify-content:center;align-items:center;min-height:44px;min-width:0}
+.google-slot .notice{width:100%}
+.blocked-box{
+  display:flex;align-items:center;gap:11px;padding:12px;border-radius:14px;
+  background:#fff7f5;border:1px solid #f3d6cf;color:#7c2318;
+}
+.blocked-orb{
+  width:42px;height:42px;border-radius:13px;flex:none;display:grid;place-items:center;
+  background:#fbe4df;color:#9c2f1f;
+}
+@media (max-width:430px){
+  .google-slot{overflow:hidden}
+}
+
 /* ---------- plans & licences ---------- */
 .plan-chip{
   height:28px;padding:0 10px;border-radius:999px;border:1px solid var(--line);
@@ -817,6 +852,7 @@ table.tbl .t-strong{font-weight:600}
       </div>
       <nav class="nav-pill" id="navPill"></nav>
       <div class="top-actions">
+        <button class="account-btn" id="accountBtn" data-action="account" title="Sign in with Google (optional)"></button>
         <button class="plan-chip" id="planChip" data-action="upgrade" title="Compare Free and Pro">Free</button>
         <span class="net-pill" id="netPill" title="Core features work offline"><span class="net-dot"></span><span id="netLabel">Online</span></span>
         <button class="icon-btn" id="btnGlobalSearch" title="Global search (/)"></button>
@@ -1474,6 +1510,7 @@ function openModal(opts){
 function closeModal(){
   $('#overlay').classList.remove('on');
   modalStack.pop();
+  if (window._uniposAfterSignIn) window._uniposAfterSignIn = null;
 }
 function confirmDialog(title, message, onYes, opts){
   const o = opts || {};
@@ -2147,6 +2184,7 @@ function renderShell(){
   setUser(currentUser());
   refreshNotifDot();
   refreshPlanChip();
+  refreshAccountBtn();
   updateNetPill();
 }
 
@@ -2206,6 +2244,7 @@ function afterRender(view){
       const bar = tab.parentElement;
       bar.scrollLeft = Math.max(0, tab.offsetLeft - 12);
     }
+    if (typeof mountGoogleButtons === 'function') mountGoogleButtons($('#settingsPane') || document);
   }
   if (view === 'pos'){
     renderProductGrid();
@@ -4170,15 +4209,17 @@ function openShortcuts(){
 }
 /* ============================================================================
    Plans & licensing
-   Free / Pro gating, PayHere one-time checkout and licence activation.
+   Free / Pro gating, optional Google sign-in, PayHere one-time checkout,
+   licence activation and one-device Pro locking.
 
    No card data and no merchant secret is stored in this file. The Cloudflare
-   Worker creates the PayHere hash, verifies the server notification and issues
-   a signed lifetime licence; this file only stores the resulting key.
+   Worker creates the PayHere hash, verifies the server notification, verifies
+   Google ID tokens and issues a signed lifetime licence bound to one device;
+   this file only stores the resulting key.
    ========================================================================== */
 
 const DEFAULT_LICENSE_API = 'https://license.theunipos.org';
-const PLAN_FALLBACK = { price: 10000, currency: 'LKR', product: 'UniPOS Pro — lifetime licence' };
+const PLAN_FALLBACK = { price: 10000, currency: 'LKR', product: 'UniPOS Pro — lifetime licence', googleClientId: '' };
 const PLAN_LIMITS = { products: 20, customers: 20 };
 const PRO_VIEWS = {
   inventory: 'Inventory',
@@ -4190,6 +4231,13 @@ const PRO_VIEWS = {
   reports: 'Reports & analytics',
   audit: 'Audit log'
 };
+
+const DEVICE_KEY = 'unipos_device_id_v1';
+const ACCOUNT_KEY = 'unipos_account_v1';
+const GOOGLE_TOKEN_KEY = 'unipos_google_token_v1';
+const SIGNIN_PROMPT_KEY = 'unipos_signin_prompt_seen_v1';
+let _googleScriptPromise = null;
+let _googleInitClient = '';
 
 function getLicenseApi(){
   try{
@@ -4226,13 +4274,105 @@ function refreshPlanChip(){
   chip.title = pro ? 'Pro licence active — manage in Settings' : 'Free plan — compare Pro';
 }
 
+/* ---------------------------------------------------------- device + account */
+function getDeviceId(){
+  try{
+    let id = localStorage.getItem(DEVICE_KEY);
+    if (!id || !/^[A-Za-z0-9_-]{8,80}$/.test(id)){
+      id = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : ('dev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12));
+      localStorage.setItem(DEVICE_KEY, id);
+    }
+    return id;
+  }catch(e){ return 'dev-temporary'; }
+}
+function deviceLabel(){
+  const ua = navigator.userAgent || '';
+  let browser = 'Browser';
+  if (/Edg\//.test(ua)) browser = 'Edge';
+  else if (/OPR\//.test(ua)) browser = 'Opera';
+  else if (/Chrome\//.test(ua)) browser = 'Chrome';
+  else if (/Firefox\//.test(ua)) browser = 'Firefox';
+  else if (/Safari\//.test(ua)) browser = 'Safari';
+  let os = 'Device';
+  if (/Windows NT/.test(ua)) os = 'Windows';
+  else if (/Android/.test(ua)) os = 'Android';
+  else if (/iPhone|iPad|iPod/.test(ua)) os = 'iOS';
+  else if (/Mac OS X/.test(ua)) os = 'macOS';
+  else if (/Linux/.test(ua)) os = 'Linux';
+  return browser + ' · ' + os;
+}
+function getAccount(){
+  try{ return JSON.parse(localStorage.getItem(ACCOUNT_KEY) || 'null'); }catch(e){ return null; }
+}
+function setAccount(acc){
+  try{
+    if (acc) localStorage.setItem(ACCOUNT_KEY, JSON.stringify(acc));
+    else localStorage.removeItem(ACCOUNT_KEY);
+  }catch(e){}
+  refreshAccountBtn();
+}
+function isSignedIn(){
+  const a = getAccount();
+  return !!(a && a.sub && a.email);
+}
+function decodeJwt(token){
+  try{
+    const parts = String(token || '').split('.');
+    if (parts.length < 2) return {};
+    const b = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(b + '='.repeat((4 - (b.length % 4)) % 4));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }catch(e){ return {}; }
+}
+function getGoogleToken(){
+  try{
+    const t = JSON.parse(sessionStorage.getItem(GOOGLE_TOKEN_KEY) || 'null');
+    if (t && t.idToken && t.exp && t.exp * 1000 > Date.now() + 15000) return t;
+  }catch(e){}
+  return null;
+}
+function setGoogleToken(credential){
+  try{
+    const p = decodeJwt(credential);
+    const t = { idToken: credential, exp: p.exp || 0, at: Date.now() };
+    sessionStorage.setItem(GOOGLE_TOKEN_KEY, JSON.stringify(t));
+    return t;
+  }catch(e){ return null; }
+}
+function clearGoogleToken(){
+  try{ sessionStorage.removeItem(GOOGLE_TOKEN_KEY); }catch(e){}
+}
+function googleGlyph(){
+  return `<svg class="g-glyph" viewBox="0 0 18 18" width="15" height="15" aria-hidden="true"><path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.7-1.57 2.68-3.88 2.68-6.62z"/><path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.8.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.7H.96v2.33A9 9 0 0 0 9 18z"/><path fill="#FBBC05" d="M3.97 10.72A5.4 5.4 0 0 1 3.68 9c0-.6.1-1.18.28-1.72V4.95H.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.05l3.01-2.33z"/><path fill="#EA4335" d="M9 3.58c1.32 0 2.5.45 3.44 1.35l2.58-2.58C13.46.9 11.43 0 9 0A9 9 0 0 0 .96 4.95l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58z"/></svg>`;
+}
+function refreshAccountBtn(){
+  const btn = $('#accountBtn');
+  if (!btn) return;
+  const a = getAccount();
+  if (a && a.email){
+    const initial = (a.name || a.email || '?').trim().charAt(0).toUpperCase();
+    btn.classList.add('signed-in');
+    btn.innerHTML = (a.picture ? `<img src="${attr(a.picture)}" alt="">` : `<span class="acc-initial">${esc(initial)}</span>`) +
+      `<span class="acc-label">${esc((a.name || a.email).split(' ')[0])}</span>`;
+    btn.title = 'Google account · ' + a.email;
+  } else {
+    btn.classList.remove('signed-in');
+    btn.innerHTML = googleGlyph() + '<span class="acc-label">Sign in</span>';
+    btn.title = 'Sign in with Google (optional)';
+  }
+}
+
 /* ------------------------------------------------------------ plan config */
 let _planCfg = null;
 async function loadPlanConfig(force){
   if (_planCfg && !force) return _planCfg;
   try{
     const cached = JSON.parse(localStorage.getItem('unipos_plan_cfg') || 'null');
-    if (cached && !force && Date.now() - cached.at < 6 * 3600e3 && cached.cfg){
+    if (cached && !force && Date.now() - cached.at < 6 * 3600e3 && cached.cfg && ('googleClientId' in cached.cfg)){
       _planCfg = cached.cfg; return _planCfg;
     }
   }catch(e){}
@@ -4249,49 +4389,438 @@ async function loadPlanConfig(force){
   }catch(e){ return PLAN_FALLBACK; }
 }
 
+/* --------------------------------------------------------------- Google UI */
+function ensureGoogleScript(){
+  if (window.google && google.accounts && google.accounts.id) return Promise.resolve();
+  if (_googleScriptPromise) return _googleScriptPromise;
+  _googleScriptPromise = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client';
+    s.async = true;
+    s.defer = true;
+    s.onload = () => resolve();
+    s.onerror = () => { _googleScriptPromise = null; reject(new Error('Could not load Google sign-in.')); };
+    document.head.appendChild(s);
+  });
+  return _googleScriptPromise;
+}
+async function googleClientId(){
+  const cfg = await loadPlanConfig();
+  return (cfg && cfg.googleClientId) || '';
+}
+async function mountGoogleButtons(root){
+  const slots = $$('[data-google-slot]', root || document);
+  if (!slots.length) return;
+  let cid = '';
+  try{ cid = await googleClientId(); }catch(e){}
+  if (!cid){
+    slots.forEach(el => {
+      el.innerHTML = `<div class="notice">${icon('info', 13)}<span>Google sign-in is not configured yet. Add <b>GOOGLE_CLIENT_ID</b> to the licence server and reload.</span></div>`;
+    });
+    return;
+  }
+  try{ await ensureGoogleScript(); }catch(e){
+    slots.forEach(el => {
+      el.innerHTML = `<div class="notice">${icon('alert', 13)}<span>Could not load Google sign-in. Check your connection and reload.</span></div>`;
+    });
+    return;
+  }
+  try{
+    if (_googleInitClient !== cid){
+      google.accounts.id.initialize({
+        client_id: cid,
+        callback: handleGoogleCredential,
+        ux_mode: 'popup',
+        auto_select: false,
+        cancel_on_tap_outside: true
+      });
+      _googleInitClient = cid;
+    }
+    slots.forEach(el => {
+      if (el.dataset.busy === '1') return;
+      el.dataset.busy = '1';
+      el.innerHTML = '';
+      const w = Math.max(200, Math.min(320, el.clientWidth || 260));
+      try{
+        google.accounts.id.renderButton(el, { theme:'outline', size:'large', shape:'pill', text:'continue_with', width:w, logo_alignment:'left' });
+      }catch(e){}
+      setTimeout(() => { el.dataset.busy = '0'; }, 300);
+    });
+  }catch(e){
+    slots.forEach(el => {
+      el.innerHTML = `<div class="notice">${icon('alert', 13)}<span>Could not start Google sign-in. Reload and try again.</span></div>`;
+    });
+  }
+}
+
+async function handleGoogleCredential(response){
+  if (!response || !response.credential){ toast('Google sign-in was cancelled.', 'warn'); return; }
+  const cb = window._uniposAfterSignIn || null;
+  window._uniposAfterSignIn = null;
+  setGoogleToken(response.credential);
+  let profile = {};
+  try{ profile = decodeJwt(response.credential); }catch(e){}
+  const deviceId = getDeviceId();
+  const localLicense = isPro() && currentPlan().license ? currentPlan().license : '';
+  toast('Signing in…');
+  try{
+    const res = await fetch(getLicenseApi() + '/api/auth/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        idToken: response.credential,
+        deviceId,
+        deviceLabel: deviceLabel(),
+        localLicense
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || (data.error && !data.signedIn && !data.locked)) throw new Error(data.error || 'Google sign-in failed.');
+    const src = data.account || {};
+    const acc = {
+      sub: src.sub || profile.sub || '',
+      email: src.email || profile.email || '',
+      name: src.name || profile.name || '',
+      picture: src.picture || profile.picture || '',
+      deviceId,
+      signedInAt: new Date().toISOString()
+    };
+    if (data.plan === 'pro' && data.license){
+      setAccount(acc);
+      applyLicense(data.license, data.email || acc.email, data.order, {
+        sub: acc.sub, deviceId: data.deviceId || deviceId, accountEmail: acc.email, silent: true
+      });
+      toast('Signed in — Pro is active on this device.');
+      if (cb) setTimeout(cb, 60);
+    } else if (data.locked){
+      acc.locked = true;
+      acc.boundDeviceLabel = data.boundDeviceLabel || (src.deviceLabel || '');
+      acc.boundAt = data.boundAt || src.boundAt || null;
+      setAccount(acc);
+      if (isPro()){
+        DB.meta.plan = { tier:'free' };
+        saveDB();
+        refreshPlanChip();
+        render();
+      }
+      showBlockedDevice(data, acc);
+      toast('Signed in — Pro is locked to another device.', 'warn', 6000);
+    } else {
+      setAccount(acc);
+      if (isPro() && localLicense){
+        DB.meta.plan = { tier:'free' };
+        saveDB();
+        refreshPlanChip();
+        render();
+      }
+      toast(data.localLicenseError || ('Signed in as ' + (acc.email || 'Google user')), data.localLicenseError ? 'warn' : '', data.localLicenseError ? 6000 : 3200);
+      closeModal();
+      if (cb) setTimeout(cb, 60);
+    }
+  }catch(err){
+    toast(err.message || 'Google sign-in failed.', 'err', 7000);
+  }
+}
+
+function openSignInModal(opts){
+  const o = opts || {};
+  const signedIn = isSignedIn();
+  openModal({
+    title: o.welcome ? 'Welcome to UniPOS' : 'Sign in with Google',
+    size: 'narrow',
+    noFocus: true,
+    body: `
+      ${o.message ? `<div class="notice info">${icon('info', 13)}<span>${esc(o.message)}</span></div>` : ''}
+      <div class="signin-hero">
+        <div class="signin-orb">${icon('user', 20)}</div>
+        <div style="min-width:0">
+          <div style="font-weight:700;font-size:15px">${signedIn ? 'Sign in again' : 'Keep your Pro plan on this device'}</div>
+          <div class="tiny">Google sign-in only. Your business data stays in this browser — only your name, email and Pro plan are kept on the licence server.</div>
+        </div>
+      </div>
+      <div class="google-slot" data-google-slot></div>
+      ${signedIn ? `<div class="tiny">Currently signed in as ${esc((getAccount() || {}).email || '')}</div>` : ''}
+    `,
+    actions: [
+      { label: signedIn ? 'Cancel' : 'Continue without signing in', kind:'ghost' }
+    ],
+    onMount(body){ mountGoogleButtons(body); }
+  });
+}
+
+function openAccountModal(){
+  const a = getAccount();
+  if (!a || !a.email){ openSignInModal(); return; }
+  const pro = isPro();
+  const tok = getGoogleToken();
+  openModal({
+    title: 'Google account',
+    size: 'narrow',
+    noFocus: true,
+    body: `
+      <div class="signin-hero">
+        ${a.picture ? `<img class="acc-pic" src="${attr(a.picture)}" alt="">` : `<div class="signin-orb">${esc((a.name || a.email || '?').charAt(0).toUpperCase())}</div>`}
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:700;font-size:15px;overflow:hidden;text-overflow:ellipsis">${esc(a.name || 'Google user')}</div>
+          <div class="tiny" style="overflow:hidden;text-overflow:ellipsis">${esc(a.email || '')}</div>
+        </div>
+      </div>
+      <div class="kv"><span>Plan</span><b>${pro ? 'Pro · lifetime' : 'Free'}</b></div>
+      <div class="kv"><span>This device</span><b>${esc(deviceLabel())}</b></div>
+      <div class="kv"><span>Device ID</span><b style="font-size:10px">${esc(getDeviceId().slice(0, 18))}${getDeviceId().length > 18 ? '…' : ''}</b></div>
+      ${a.locked ? `<div class="notice">${icon('lock', 13)}<span><b>Pro is locked to another device${a.boundDeviceLabel ? ' (' + esc(a.boundDeviceLabel) + ')' : ''}.</b> Ask support to release the old device, then tap Move Pro to this device.</span></div>` : ''}
+      ${!tok ? `<div class="notice">${icon('info', 13)}<span>Your sign-in session expired. Use the Google button below before purchasing or moving Pro.</span></div>` : ''}
+      <div class="google-slot" data-google-slot></div>
+    `,
+    actions: [
+      { label:'Close', kind:'ghost' },
+      a.locked
+        ? { label:'Move Pro to this device', kind:'primary', keepOpen:true, onClick(){ moveProToThisDevice(); } }
+        : { label: pro ? 'Manage plan' : 'Upgrade to Pro', kind:'', onClick(){ pro ? openPlanStatus() : openPlans(''); } },
+      { label:'Sign out', kind:'danger', onClick(){ signOut(); } }
+    ],
+    onMount(body){ mountGoogleButtons(body); }
+  });
+}
+
+function signOut(){
+  window._uniposAfterSignIn = null;
+  clearGoogleToken();
+  setAccount(null);
+  const wasPro = isPro();
+  if (wasPro){
+    DB.meta.plan = { tier:'free' };
+    audit('plan.signed_out', 'config', 'plan', { note:'Google sign-out paused Pro on this device' });
+    saveDB();
+    if (PRO_VIEWS[UI.view]) UI.view = 'dashboard';
+  }
+  refreshPlanChip();
+  render();
+  closeModal();
+  toast(wasPro ? 'Signed out — Pro is paused on this device.' : 'Signed out.');
+}
+
+function showBlockedDevice(data, acc){
+  const a = acc || getAccount() || {};
+  const label = data.boundDeviceLabel || (data.account && data.account.deviceLabel) || a.boundDeviceLabel || 'another device';
+  const boundAt = data.boundAt || (data.account && data.account.boundAt) || a.boundAt;
+  openModal({
+    title: 'Pro is active on another device',
+    size: 'narrow',
+    noFocus: true,
+    body: `
+      <div class="notice" style="display:flex">${icon('lock', 13)}<span><b>This Google account already has Pro on another device.</b> One Pro account works on one device at a time.</span></div>
+      <div class="blocked-box">
+        <div class="blocked-orb">${icon('lock', 20)}</div>
+        <div>
+          <div style="font-weight:700">Pro is blocked on this device</div>
+          <div class="tiny">Signed in as ${esc(a.email || '')}</div>
+        </div>
+      </div>
+      <div class="kv"><span>Licensed device</span><b>${esc(label)}</b></div>
+      ${boundAt ? `<div class="kv"><span>Activated</span><b>${esc(fmtDate(boundAt))}</b></div>` : ''}
+      <div class="kv"><span>This device</span><b>${esc(deviceLabel())}</b></div>
+      <p class="tiny" style="line-height:1.55">Ask support to release your old device. Once it is released, tap <b>Move Pro to this device</b>.</p>
+      <div id="blockedMsg" class="tiny"></div>
+    `,
+    actions: [
+      { label:'Close', kind:'ghost' },
+      { label:'Move Pro to this device', kind:'primary', keepOpen:true, onClick(){ moveProToThisDevice(); } }
+    ]
+  });
+}
+
+async function moveProToThisDevice(){
+  const tok = getGoogleToken();
+  if (!tok){
+    openSignInModal({ message: 'Sign in again to move Pro to this device.' });
+    return;
+  }
+  const msg = $('#blockedMsg');
+  if (msg) msg.textContent = 'Checking with the licence server…';
+  try{
+    const res = await fetch(getLicenseApi() + '/api/account/move-device', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: tok.idToken, deviceId: getDeviceId(), deviceLabel: deviceLabel() })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.plan === 'pro' && data.license){
+      const old = getAccount() || {};
+      const src = data.account || {};
+      const acc = {
+        sub: src.sub || old.sub || '',
+        email: src.email || old.email || '',
+        name: src.name || old.name || '',
+        picture: src.picture || old.picture || '',
+        deviceId: getDeviceId(),
+        signedInAt: old.signedInAt || new Date().toISOString()
+      };
+      setAccount(acc);
+      applyLicense(data.license, data.email || acc.email, data.order, {
+        sub: acc.sub, deviceId: getDeviceId(), accountEmail: acc.email
+      });
+      toast('Pro moved to this device.');
+      return;
+    }
+    if (data.pending || data.locked){
+      if (msg) msg.textContent = data.error || 'Support must release your old device first. After that, tap Move Pro to this device again.';
+      toast('Request recorded — support must release the old device first.', 'warn', 7000);
+      return;
+    }
+    throw new Error(data.error || 'Could not move Pro right now.');
+  }catch(err){
+    if (msg) msg.textContent = err.message || 'Could not reach the licence server.';
+    toast(err.message || 'Could not reach the licence server.', 'err', 7000);
+  }
+}
+
+async function initAccount(){
+  refreshAccountBtn();
+  let cid = '';
+  try{ cid = await googleClientId(); }catch(e){}
+  const a = getAccount();
+  const tok = getGoogleToken();
+  if (a && a.sub && tok){
+    try{
+      const res = await fetch(getLicenseApi() + '/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idToken: tok.idToken,
+          deviceId: getDeviceId(),
+          deviceLabel: deviceLabel(),
+          localLicense: isPro() && currentPlan().license ? currentPlan().license : ''
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.signedIn){
+        const src = data.account || {};
+        const acc = {
+          sub: src.sub || a.sub,
+          email: src.email || a.email,
+          name: src.name || a.name,
+          picture: src.picture || a.picture,
+          deviceId: getDeviceId(),
+          signedInAt: a.signedInAt || new Date().toISOString()
+        };
+        if (data.plan === 'pro' && data.license){
+          setAccount(acc);
+          applyLicense(data.license, data.email || acc.email, data.order, {
+            sub: acc.sub, deviceId: data.deviceId || getDeviceId(), accountEmail: acc.email, silent: true
+          });
+        } else if (data.locked){
+          acc.locked = true;
+          acc.boundDeviceLabel = data.boundDeviceLabel || src.deviceLabel || '';
+          acc.boundAt = data.boundAt || src.boundAt || null;
+          setAccount(acc);
+          if (isPro()){
+            DB.meta.plan = { tier:'free' };
+            saveDB();
+            refreshPlanChip();
+            render();
+          }
+          if (!sessionStorage.getItem('unipos_blocked_seen')){
+            try{ sessionStorage.setItem('unipos_blocked_seen', '1'); }catch(e){}
+            showBlockedDevice(data, acc);
+          }
+        } else {
+          setAccount(acc);
+          if (isPro() && data.localLicenseError){
+            DB.meta.plan = { tier:'free' };
+            saveDB();
+            refreshPlanChip();
+            render();
+          }
+        }
+      }
+    }catch(e){ /* offline: keep cached state */ }
+    return;
+  }
+  if (!a && cid && DB && DB.config && !$('#setup').classList.contains('on')){
+    let seen = false;
+    try{ seen = localStorage.getItem(SIGNIN_PROMPT_KEY) === '1'; }catch(e){}
+    if (!seen){
+      try{ localStorage.setItem(SIGNIN_PROMPT_KEY, '1'); }catch(e){}
+      setTimeout(() => {
+        if (!getAccount() && !$('#overlay').classList.contains('on')) openSignInModal({ welcome: true });
+      }, 500);
+    }
+  }
+}
+
 /* --------------------------------------------------------------- plan UI */
+function planCompareHTML(cfg){
+  return `<div class="plan-compare">
+    <div class="plan-box">
+      <span class="chip grey">Free</span>
+      <div class="plan-price">Rs 0</div>
+      <div class="tiny">For getting started</div>
+      <ul class="plan-list">
+        <li>${icon('check')}<span>POS checkout and sales recording</span></li>
+        <li>${icon('check')}<span>Up to ${PLAN_LIMITS.products} products and ${PLAN_LIMITS.customers} customers</span></li>
+        <li>${icon('check')}<span>Cash, card and other payment recording</span></li>
+        <li>${icon('check')}<span>Basic CSV export and backup</span></li>
+        <li class="off">${icon('x')}<span>Inventory, purchases and suppliers</span></li>
+        <li class="off">${icon('x')}<span>Reports, audit log and staff accounts</span></li>
+      </ul>
+    </div>
+    <div class="plan-box pro">
+      <span class="chip solid">Pro · lifetime</span>
+      <div class="plan-price" id="planPrice">${esc(planPriceText(cfg))}</div>
+      <div class="tiny">One-time payment · no subscription</div>
+      <ul class="plan-list">
+        <li>${icon('check')}<span><b>Unlimited</b> products and customers</span></li>
+        <li>${icon('check')}<span>Inventory, stock movements and adjustments</span></li>
+        <li>${icon('check')}<span>Purchases, suppliers and supplier payments</span></li>
+        <li>${icon('check')}<span>Expenses and cash management with shifts</span></li>
+        <li>${icon('check')}<span>Staff accounts and permissions</span></li>
+        <li>${icon('check')}<span>Full reports, analytics and audit log</span></li>
+        <li>${icon('check')}<span>Loyalty points and credit accounts</span></li>
+      </ul>
+    </div>
+  </div>`;
+}
+
 function openPlans(reason){
   if (isPro()){ openPlanStatus(); return; }
   const cfg = _planCfg || PLAN_FALLBACK;
-  const owner = DB.config.owner || '';
+  const acc = getAccount() || {};
+  const signedIn = isSignedIn();
+  const tok = getGoogleToken();
+
+  if (!signedIn || !tok){
+    window._uniposAfterSignIn = () => openPlans(reason);
+    openModal({
+      title: 'Upgrade to Pro',
+      size: 'wide',
+      noFocus: true,
+      body: `
+        ${reason ? `<div class="notice">${icon('lock', 13)}<span><b>${esc(reason)}</b> is part of Pro. Pay once and keep it for life.</span></div>` : ''}
+        ${planCompareHTML(cfg)}
+        <div class="plan-box">
+          <div style="font-size:12px;font-weight:650">${signedIn ? 'Sign in again to continue' : 'Sign in with Google to continue'}</div>
+          <div class="tiny" style="margin:4px 0 10px">Pro is linked to your Google account and one device. No email/password login, and your business data still stays on this device.</div>
+          <div class="google-slot" data-google-slot></div>
+        </div>
+      `,
+      actions: [{ label: 'Not now', kind: 'ghost' }],
+      onMount(body){ mountGoogleButtons(body); }
+    });
+    return;
+  }
+
   openModal({
     title: 'Upgrade to Pro',
     size: 'wide',
     noFocus: true,
     body: `
       ${reason ? `<div class="notice">${icon('lock', 13)}<span><b>${esc(reason)}</b> is part of Pro. Pay once and keep it for life.</span></div>` : ''}
-      <div class="plan-compare">
-        <div class="plan-box">
-          <span class="chip grey">Free</span>
-          <div class="plan-price">Rs 0</div>
-          <div class="tiny">For getting started</div>
-          <ul class="plan-list">
-            <li>${icon('check')}<span>POS checkout and sales recording</span></li>
-            <li>${icon('check')}<span>Up to ${PLAN_LIMITS.products} products and ${PLAN_LIMITS.customers} customers</span></li>
-            <li>${icon('check')}<span>Cash, card and other payment recording</span></li>
-            <li>${icon('check')}<span>Basic CSV export and backup</span></li>
-            <li class="off">${icon('x')}<span>Inventory, purchases and suppliers</span></li>
-            <li class="off">${icon('x')}<span>Reports, audit log and staff accounts</span></li>
-          </ul>
-        </div>
-        <div class="plan-box pro">
-          <span class="chip solid">Pro · lifetime</span>
-          <div class="plan-price" id="planPrice">${esc(planPriceText(cfg))}</div>
-          <div class="tiny">One-time payment · no subscription</div>
-          <ul class="plan-list">
-            <li>${icon('check')}<span><b>Unlimited</b> products and customers</span></li>
-            <li>${icon('check')}<span>Inventory, stock movements and adjustments</span></li>
-            <li>${icon('check')}<span>Purchases, suppliers and supplier payments</span></li>
-            <li>${icon('check')}<span>Expenses and cash management with shifts</span></li>
-            <li>${icon('check')}<span>Staff accounts and permissions</span></li>
-            <li>${icon('check')}<span>Full reports, analytics and audit log</span></li>
-            <li>${icon('check')}<span>Loyalty points and credit accounts</span></li>
-          </ul>
-        </div>
-      </div>
+      <div class="notice info">${icon('info', 13)}<span>Signed in as <b>${esc(acc.email || '')}</b>. Pro will be linked to this Google account and this device (${esc(deviceLabel())}). One Pro account = one device.</span></div>
+      ${planCompareHTML(cfg)}
       <div class="grid2" style="margin-top:2px">
-        <div class="field"><label>Full name</label><input id="payName" value="${attr(owner)}" autocomplete="name"></div>
-        <div class="field"><label>Email for receipt</label><input id="payEmail" type="email" placeholder="you@business.com" autocomplete="email"></div>
+        <div class="field"><label>Full name</label><input id="payName" value="${attr(DB.config.owner || acc.name || '')}" autocomplete="name"></div>
+        <div class="field"><label>Email for receipt</label><input id="payEmail" type="email" value="${attr(acc.email || '')}" placeholder="you@business.com" autocomplete="email"></div>
         <div class="field"><label>Phone</label><input id="payPhone" type="tel" placeholder="07X XXX XXXX" autocomplete="tel"></div>
         <div class="field"><label>Payment</label><input value="PayHere · card / wallet" disabled></div>
       </div>
@@ -4302,7 +4831,7 @@ function openPlans(reason){
           <button type="button" class="btn sm" id="licActivate">Activate</button>
         </div>
       </div>
-      <div class="tiny">Payments are processed by PayHere. UniPOS never sees your card details. The licence is stored on this device and can be re-activated anywhere with the same key.</div>
+      <div class="tiny">Payments are processed by PayHere. UniPOS never sees your card details. The licence is stored on this device and is locked to it; moving to a new device requires a support release.</div>
     `,
     onMount(body){
       loadPlanConfig().then(c => {
@@ -4325,6 +4854,7 @@ function openPlans(reason){
 
 function openPlanStatus(){
   const p = currentPlan();
+  const acc = getAccount() || {};
   openModal({
     title: 'Plan & licence', size: 'narrow',
     body: `
@@ -4335,7 +4865,9 @@ function openPlanStatus(){
           <div class="tiny">Lifetime licence · active on this device</div>
         </div>
       </div>
-      <div class="kv"><span>Licensed to</span><b>${esc(p.email || '—')}</b></div>
+      <div class="kv"><span>Licensed to</span><b>${esc(p.email || acc.email || '—')}</b></div>
+      <div class="kv"><span>Google account</span><b>${esc(acc.email || '—')}</b></div>
+      <div class="kv"><span>Device</span><b>${esc(deviceLabel())}</b></div>
       <div class="kv"><span>Activated</span><b>${esc(p.activatedAt ? fmtDate(p.activatedAt) : '—')}</b></div>
       <div class="kv"><span>Order</span><b>${esc(p.order || '—')}</b></div>
       <div class="field"><label>Licence key</label><textarea id="myLic" readonly rows="3" style="font-size:10.5px">${esc(p.license || '')}</textarea></div>
@@ -4360,6 +4892,13 @@ async function startPayHere(){
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)){ toast('Enter a valid email address.', 'err'); $('#payEmail').focus(); return; }
   if (phone.replace(/\D/g, '').length < 9){ toast('Enter a valid phone number.', 'err'); $('#payPhone').focus(); return; }
 
+  const tok = getGoogleToken();
+  if (!tok || !isSignedIn()){
+    window._uniposAfterSignIn = () => openPlans('');
+    openSignInModal({ message: 'Sign in again to continue to payment.' });
+    return;
+  }
+
   const payBtn = $$('#modalFoot .btn').find(b => /^Pay /.test(b.textContent));
   if (payBtn){ payBtn.disabled = true; payBtn.textContent = 'Opening PayHere…'; }
 
@@ -4367,7 +4906,7 @@ async function startPayHere(){
     const res = await fetch(getLicenseApi() + '/api/checkout', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, email, phone })
+      body: JSON.stringify({ idToken: tok.idToken, deviceId: getDeviceId(), deviceLabel: deviceLabel(), name, email, phone })
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data || !data.fields) throw new Error(data.error || 'Checkout is not available right now.');
@@ -4392,22 +4931,27 @@ async function startPayHere(){
 }
 
 /* ------------------------------------------------------ licence handling */
-function applyLicense(license, email, order){
+function applyLicense(license, email, order, extra){
+  const x = extra || {};
   DB.meta.plan = {
     tier: 'pro',
     license: license || '',
     email: email || '',
     order: order || '',
-    activatedAt: new Date().toISOString()
+    activatedAt: new Date().toISOString(),
+    sub: x.sub || '',
+    deviceId: x.deviceId || getDeviceId(),
+    accountEmail: x.accountEmail || ''
   };
   saveDB();
   audit('plan.activated', 'config', 'plan', { note: 'Pro licence activated' });
   refreshPlanChip();
+  refreshAccountBtn();
   if (PRO_VIEWS[UI.view]) UI.view = 'dashboard';
   const open = $('#overlay').classList.contains('on');
   if (open) closeModal();
   render();
-  toast('Pro unlocked — thank you!');
+  if (!x.silent) toast('Pro unlocked — thank you!');
 }
 
 async function activateLicenseKey(key, quiet){
@@ -4415,16 +4959,44 @@ async function activateLicenseKey(key, quiet){
     if (!quiet) toast('Paste your licence key first.', 'err');
     return false;
   }
+  const tok = getGoogleToken();
+  if (!tok || !isSignedIn()){
+    if (!quiet){
+      window._uniposAfterSignIn = () => activateLicenseKey(key);
+      openSignInModal({ message: 'Sign in with Google to activate Pro on this device.' });
+    } else {
+      toast('Sign in with Google to activate Pro.', 'warn');
+    }
+    return false;
+  }
   try{
-    const res = await fetch(getLicenseApi() + '/api/verify', {
+    const res = await fetch(getLicenseApi() + '/api/auth/google', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ license: key })
+      body: JSON.stringify({
+        idToken: tok.idToken,
+        deviceId: getDeviceId(),
+        deviceLabel: deviceLabel(),
+        localLicense: key
+      })
     });
     const d = await res.json().catch(() => ({}));
-    if (!res.ok || !d.valid) throw new Error(d.error || 'That licence key was not recognised.');
-    applyLicense(key, d.email, d.order);
-    return true;
+    if (!res.ok) throw new Error(d.error || 'Could not verify the licence.');
+    if (d.plan === 'pro' && d.license){
+      const acc = getAccount() || {};
+      applyLicense(d.license, d.email || acc.email || '', d.order, {
+        sub: (d.account && d.account.sub) || acc.sub || '',
+        deviceId: d.deviceId || getDeviceId(),
+        accountEmail: (d.account && d.account.email) || acc.email || ''
+      });
+      return true;
+    }
+    if (d.locked){
+      showBlockedDevice(d, getAccount());
+      throw new Error(d.error || 'This licence is locked to another device.');
+    }
+    if (d.localLicenseError) throw new Error(d.localLicenseError);
+    throw new Error('That licence key was not recognised.');
   }catch(err){
     if (!quiet) toast(err.message || 'Could not verify the licence.', 'err', 7000);
     return false;
@@ -4434,9 +5006,23 @@ async function activateLicenseKey(key, quiet){
 async function claimOrder(orderId){
   if (!orderId) return false;
   try{
-    const res = await fetch(getLicenseApi() + '/api/license?order_id=' + encodeURIComponent(orderId));
+    const res = await fetch(getLicenseApi() + '/api/license?order_id=' + encodeURIComponent(orderId) +
+      '&deviceId=' + encodeURIComponent(getDeviceId()));
     const d = await res.json().catch(() => ({}));
-    if (res.ok && d.ok && d.license){ applyLicense(d.license, d.email, d.order); return true; }
+    if (res.ok && d.ok && d.license){
+      const acc = getAccount() || {};
+      applyLicense(d.license, d.email, d.order, {
+        sub: d.sub || acc.sub || '',
+        deviceId: d.deviceId || getDeviceId(),
+        accountEmail: d.accountEmail || acc.email || ''
+      });
+      return true;
+    }
+    if (d && d.locked){
+      if (isPro()){ DB.meta.plan = { tier:'free' }; saveDB(); refreshPlanChip(); render(); }
+      toast('This order is locked to the device used at checkout. Sign in on that device.', 'err', 8000);
+      return false;
+    }
     toast('Payment received — your licence is still being confirmed. Reopen this page in a minute.', 'warn', 8000);
   }catch(e){
     toast('Could not confirm the payment. Check the connection and reopen this page.', 'err', 7000);
@@ -4444,33 +5030,74 @@ async function claimOrder(orderId){
   return false;
 }
 
-async function verifyStoredLicense(){
+async function verifyStoredLicense(silent){
   const p = currentPlan();
-  if (p.tier !== 'pro' || !p.license || !navigator.onLine) return;
+  if (p.tier !== 'pro' || !p.license || !navigator.onLine) return false;
   try{
     const res = await fetch(getLicenseApi() + '/api/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ license: p.license })
+      body: JSON.stringify({ license: p.license, deviceId: getDeviceId() })
     });
-    if (!res.ok) return;
+    if (!res.ok) return false;
     const d = await res.json();
     if (d && d.valid === false){
       DB.meta.plan = { tier:'free' };
-      saveDB(); refreshPlanChip();
-      if (PRO_VIEWS[UI.view]) render();
-      toast('Your Pro licence is no longer valid. Contact support.', 'warn', 8000);
+      saveDB(); refreshPlanChip(); refreshAccountBtn();
+      if (PRO_VIEWS[UI.view]) UI.view = 'dashboard';
+      render();
+      if (!silent) toast(d.locked
+        ? 'Pro is locked to another device or was moved. Sign in with Google for help.'
+        : 'Your Pro licence is no longer valid. Contact support.', 'warn', 8000);
+      return false;
     }
-  }catch(e){ /* offline: keep the cached licence */ }
+    return true;
+  }catch(e){ /* offline: keep the cached licence */ return false; }
 }
 
 /* ------------------------------------------------------- settings panel */
 function planSettingsPane(){
   const pro = isPro();
   const p = currentPlan();
+  const a = getAccount();
+  const tok = getGoogleToken();
   const up = planUsage('products');
   const uc = planUsage('customers');
-  return `<div class="card">
+
+  const accountCard = `<div class="card">
+    <div class="card-head">
+      <div class="card-icon">${icon('user', 13)}</div>
+      <div class="grow"><h3>Google account</h3><div class="muted">Optional sign-in · required for Pro · one Pro account = one device</div></div>
+      <span class="chip ${a ? '' : 'grey'}">${a ? 'SIGNED IN' : 'SIGNED OUT'}</span>
+    </div>
+    ${a ? `
+      <div class="signin-hero">
+        ${a.picture ? `<img class="acc-pic" src="${attr(a.picture)}" alt="">` : `<div class="signin-orb">${esc((a.name || a.email || '?').charAt(0).toUpperCase())}</div>`}
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis">${esc(a.name || 'Google user')}</div>
+          <div class="tiny">${esc(a.email || '')}</div>
+        </div>
+        <button class="btn sm" data-action="sign-out">Sign out</button>
+      </div>
+      <div class="kv" style="margin-top:10px"><span>This device</span><b>${esc(deviceLabel())}</b></div>
+      <div class="kv"><span>Device ID</span><b style="font-size:10px">${esc(getDeviceId().slice(0, 18))}${getDeviceId().length > 18 ? '…' : ''}</b></div>
+      ${a.locked ? `<div class="notice" style="margin-top:10px">${icon('lock', 13)}<span><b>Pro is locked to another device${a.boundDeviceLabel ? ' (' + esc(a.boundDeviceLabel) + ')' : ''}.</b> Ask support to release the old device, then tap Move Pro to this device.</span></div>
+        <button class="btn sm primary" data-action="move-device" style="margin-top:8px">Move Pro to this device</button>` : ''}
+      ${!tok ? `<div class="notice" style="margin-top:10px">${icon('info', 13)}<span>Sign-in session expired. Sign in again before purchasing or moving Pro.</span></div>
+        <div class="google-slot" data-google-slot style="margin-top:10px"></div>` : ''}
+    ` : `
+      <div class="signin-hero">
+        <div class="signin-orb">${icon('user', 20)}</div>
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:700;font-size:14px">Sign in with Google</div>
+          <div class="tiny">Only needed for Pro. Free works without an account, and business data always stays on this device.</div>
+        </div>
+      </div>
+      <div class="google-slot" data-google-slot style="margin-top:12px"></div>
+    `}
+  </div>`;
+
+  return accountCard + `<div class="card">
     <div class="card-head">
       <div class="card-icon">${icon('shield', 13)}</div>
       <div class="grow"><h3>Plan &amp; licence</h3><div class="muted">One-time payment · lifetime licence · no subscription</div></div>
@@ -4486,7 +5113,7 @@ function planSettingsPane(){
     </div>
     ${pro ? `
       <div style="margin-top:14px">
-        <div class="kv"><span>Licensed to</span><b>${esc(p.email || '—')}</b></div>
+        <div class="kv"><span>Licensed to</span><b>${esc(p.email || (a && a.email) || '—')}</b></div>
         <div class="kv"><span>Activated</span><b>${esc(p.activatedAt ? fmtDate(p.activatedAt) : '—')}</b></div>
         <div class="kv"><span>Order</span><b>${esc(p.order || '—')}</b></div>
         <div class="field" style="margin-top:10px"><label>Licence key</label><textarea id="set_licence" readonly rows="2" style="font-size:10.5px">${esc(p.license || '')}</textarea></div>
@@ -4608,6 +5235,7 @@ async function finishSetup(){
   scanAlerts();
   navigate('dashboard');
   toast('Welcome to UniPOS, ' + cfg.bizName.split(' ')[0] + '!');
+  setTimeout(() => { if (typeof initAccount === 'function') initAccount(); }, 600);
 }
 
 /* --------------------------------- lock --------------------------------- */
@@ -4647,6 +5275,9 @@ function saveHeld(){
 /* ------------------------------ actions map ----------------------------- */
 const ACTIONS = {
   'upgrade': () => openPlans(''),
+  'account': () => openAccountModal(),
+  'sign-out': () => signOut(),
+  'move-device': () => moveProToThisDevice(),
   'activate-license': () => activateLicenseKey(($('#set_licence') || {}).value ? $('#set_licence').value.trim() : ''),
   'save-license-api': () => {
     const el = $('#licenseApiInput');
@@ -4668,15 +5299,18 @@ const ACTIONS = {
     const key = currentPlan().license;
     if (!key){ toast('No licence stored on this device.', 'warn'); return; }
     toast('Verifying licence…');
-    const ok = await activateLicenseKey(key, true);
+    const ok = await verifyStoredLicense(true);
     toast(ok ? 'Licence is valid.' : 'Could not verify the licence. Check the connection.', ok ? '' : 'err');
   },
   'deactivate-license': () => {
-    confirmDialog('Remove Pro from this device?', 'Your data stays, but Pro screens lock until you activate the same key again.', () => {
+    confirmDialog('Remove Pro from this device?', 'Your data stays. Your Google account still holds this Pro licence on this device — sign in again to restore it. To move Pro to a new device, support must release this device.', () => {
       DB.meta.plan = { tier:'free' };
       audit('plan.deactivated', 'config', 'plan', { note:'Licence removed from this device' });
       saveDB();
+      clearGoogleToken();
+      setAccount(null);
       if (PRO_VIEWS[UI.view]) UI.view = 'dashboard';
+      refreshPlanChip();
       render();
       toast('Pro licence removed from this device.');
     }, { danger:true, yes:'Remove licence' });
@@ -5488,6 +6122,7 @@ function boot(){
     else if (isPro()) setTimeout(verifyStoredLicense, 1600);
     if (q.get('cancelled')) toast('Checkout cancelled — nothing was charged.', 'warn', 5000);
   }catch(e){}
+  setTimeout(() => { if (typeof initAccount === 'function') initAccount(); }, 400);
   scanAlerts();
   refreshNotifDot();
   startAutoLock();
